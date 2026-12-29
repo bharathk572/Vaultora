@@ -78,10 +78,23 @@ The [shard connection manager](backend/src/main/java/com/banking/systemdesign/sh
 
 | Component | Implementation |
 | --- | --- |
-| [Rate limiting](backend/src/main/java/com/banking/systemdesign/ratelimiter) | A Redis Lua script updates token buckets atomically. If Redis is unavailable, each API instance enforces its own local limit. Rejected requests return HTTP `429` with a `Retry-After` header. |
-| [Autocomplete](backend/src/main/java/com/banking/service/BankingAutocompleteService.java) | A prefix trie matches names from the built-in biller list and saved beneficiaries. Redis caches results, with separate beneficiary keys for each customer. |
+| [Rate limiting](backend/src/main/java/com/banking/systemdesign/ratelimiter) | A Redis Lua script checks and updates each token bucket atomically. If Redis is unavailable, each API instance applies the same rules with independent local counters. |
+| [Autocomplete](backend/src/main/java/com/banking/service/BankingAutocompleteService.java) | A prefix trie searches active billers and each customer’s saved payees. Suggestions mask account numbers and use saved IDs to distinguish payees with identical nicknames. |
 | [Transaction IDs](backend/src/main/java/com/banking/systemdesign/idgenerator) | A Snowflake-style generator combines time, node and sequence values to produce transaction identifiers. |
 | [Receipt links](backend/src/main/java/com/banking/systemdesign/urlshortener) | Short codes let customers reopen receipts from a compact URL. |
+
+### Rate limits and search
+
+Each request category has a separate token bucket. Typing a payee’s name uses the autocomplete bucket, so a long search leaves the transfer and payment limits untouched.
+
+| Category | Capacity | Refill |
+| --- | ---: | --- |
+| Autocomplete | 30 | 5 tokens every second |
+| Sign-in and registration, MPIN, transfers, bill payments, beneficiaries and transaction history | 10 per category | 20 tokens every 15 seconds, capped at 10 |
+
+Configure the buckets in [application.properties](backend/src/main/resources/application.properties). When a bucket is empty, the API returns HTTP `429` with the seconds until the next refill in `Retry-After`. Transaction history retries once after that delay. Switching accounts cancels the pending retry.
+
+Biller search matches names, individual words and biller IDs. After a biller status change commits, the next search uses the updated catalog. Adding a saved payee invalidates only that customer’s [cached suggestions](backend/src/main/java/com/banking/service/AutocompleteCache.java).
 
 ## API checks
 
@@ -90,8 +103,8 @@ With the backend running, open these endpoints directly in a browser.
 | Endpoint | What to check |
 | --- | --- |
 | [`GET /api/health`](http://localhost:8081/api/health) | The API responds with its service name, status and timestamp. |
-| [`GET /api/autocomplete/billers?query=city&limit=5`](http://localhost:8081/api/autocomplete/billers?query=city&limit=5) | The suggestions include **City Electric Co.** |
-| [`GET /api/metrics`](http://localhost:8081/api/metrics) | The `rateLimiter` object reports allowed and rejected requests and average decision time. |
+| [`GET /api/autocomplete/billers?query=tax&limit=5`](http://localhost:8081/api/autocomplete/billers?query=tax&limit=5) | The suggestions include **Rates & Taxes Office** while that biller is active. |
+| [`GET /api/metrics`](http://localhost:8081/api/metrics) | The `rateLimiter` object reports allowed and rejected requests, average decision time and the number of decisions handled by the local fallback. |
 
 ## Testing
 
@@ -99,6 +112,14 @@ With the backend running, open these endpoints directly in a browser.
 | --- | --- | --- |
 | `backend/` | `mvn test` | Run unit and integration tests with an in-memory H2 database. |
 | `frontend/` | `npm run build` | Build the React application into `frontend/dist/`. |
+
+To check shared rate limits and cache invalidation, start a disposable Redis instance on an unused port. For example, run these commands from `backend/` with Docker running.
+
+```sh
+docker run --rm -d --name vaultora-test-redis -p 127.0.0.1:6381:6379 redis:7-alpine
+mvn "-Dspring.data.redis.port=6381" "-Dtest=RedisIntegrationIT" test
+docker stop vaultora-test-redis
+```
 
 The H2 suite does not verify replication across PostgreSQL instances. Use the Compose environment to exercise that path.
 
