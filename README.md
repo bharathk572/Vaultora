@@ -1,34 +1,40 @@
 # Vaultora
 
-Vaultora is an online banking simulator built by [Bharath K](https://github.com/bharathk572) and [Ahamed Jaseem](https://github.com/Ahmed-O28) for the System Design Lab at SSN College of Engineering. This repository contains Bharath's copy of the lab project.
+**Online banking simulator built with Spring Boot, React, PostgreSQL and Redis.**
 
-Customers can transfer funds, save beneficiaries, pay bills and view transaction receipts. An admin dashboard manages customer accounts and billers. All balances and transactions are simulated.
+Vaultora lets customers transfer funds, pay bills, manage beneficiaries and share receipts. An admin dashboard provides a separate view of customers, transactions and billers. All accounts and payments are simulated.
 
-## System design
+[Quick start](#quick-start) · [Try a transfer](#try-a-transfer) · [Architecture](#architecture) · [API checks](#api-checks) · [Testing](#testing)
 
-The React frontend sends requests to a Spring Boot API. The lab uses four PostgreSQL instances to explore sharding and Redis to share state between backend instances.
+## Quick start
 
-| Component | What to look for |
-| --- | --- |
-| [Rate limiter](backend/src/main/java/com/banking/systemdesign/ratelimiter) | A Redis Lua script consumes tokens atomically. An in-memory limiter handles Redis outages. |
-| [Autocomplete](backend/src/main/java/com/banking/service/BankingAutocompleteService.java) | A trie supports prefix searches for billers and saved beneficiaries. Redis caches suggestions. |
-| [Shard routing](backend/src/main/java/com/banking/systemdesign/sharding) | The backend maps records to database shards and manages their connections. |
-| [Transaction IDs](backend/src/main/java/com/banking/systemdesign/idgenerator) | Snowflake-style IDs identify transactions across nodes. |
-| [Receipt links](backend/src/main/java/com/banking/systemdesign/urlshortener) | Short codes point to saved receipts. |
+Install JDK 21, Maven, Node.js 20 or later, npm and Docker with Compose. Start Docker before running the commands below.
 
-Bharath contributed to the Spring Boot backend, including the rate limiter and autocomplete. Ahamed also maintains [his copy of the project](https://github.com/Ahmed-O28/Vaultora).
-
-## Run locally
-
-Use Java 21, Maven, Node.js 20 or later, and Docker Compose. Run these commands from the repository root to start PostgreSQL, Redis and the API.
+### 1. Start the data services
 
 ```sh
+git clone https://github.com/bharathk572/Vaultora.git
+cd Vaultora
 docker compose up -d
+docker compose ps
+```
+
+The [Compose configuration](docker-compose.yml) starts four PostgreSQL 16 instances on ports `5432–5435` and Redis 7 on port `6380`. Wait for all five containers to start before launching the API.
+
+### 2. Start the Spring Boot API
+
+In the same terminal, run the following commands.
+
+```sh
 cd backend
 mvn spring-boot:run
 ```
 
-In a second terminal, start the frontend from the repository root.
+Open the [health endpoint](http://localhost:8081/api/health) and check for `"status": "UP"`.
+
+### 3. Start the React client
+
+Open a second terminal in the repository root.
 
 ```sh
 cd frontend
@@ -36,10 +42,64 @@ npm ci
 npm run dev
 ```
 
-Open [Vaultora](http://localhost:3000) and sign in with the seeded demo account `alice@bank.local`, password `password123` and MPIN `1234`. Try typing `City` in the biller search to find City Electric Co.
+Open [Vaultora at localhost:3000](http://localhost:3000). Vite forwards API requests to Spring Boot on port `8081`.
 
-The API listens on port 8081. PostgreSQL uses ports 5432–5435 and Redis uses port 6380. Keep this lab setup local. The sample credentials and default signing key are for development only.
+## Try a transfer
 
-## Checks
+On a fresh database, [the startup routine](backend/src/main/java/com/banking/config/DataInitializer.java) creates sample accounts and saved beneficiaries.
 
-Run `mvn test` in `backend` for the H2 test suite and `npm run build` in `frontend` for the production build. The H2 tests do not exercise the full PostgreSQL cluster.
+| Email | Password | MPIN |
+| --- | --- | --- |
+| `alice@bank.local` | `password123` | `1234` |
+
+1. Sign in and open **Transfer Funds**. Select Alice’s account, `ACC-1001`.
+2. Type `Bob` in the payee search and select **Bob (Roommate)**, account `ACC-1002`.
+3. Enter `25.00`, choose **Proceed with MPIN** and confirm with the demo MPIN.
+4. Open **Transactions** to inspect the receipt. On a fresh database, Alice’s balance drops from `$5,000.00` to `$4,975.00`.
+
+> [!IMPORTANT]
+> Use fictional data only. The bundled credentials and default JWT signing key are for local development. Keep the demo services off public networks.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["React 18 · Vite"] -->|HTTP| API["Spring Boot 3.3 · Java 21"]
+    API -->|Rate limits and suggestions| Redis["Redis 7"]
+    API -->|Accounts and ledger| DB["PostgreSQL · Shard 1"]
+    API -->|Shard replication| Shards["PostgreSQL · Shards 2–4"]
+```
+
+### How a transfer works
+
+The [transfer service](backend/src/main/java/com/banking/service/TransferService.java) locks both accounts in account-number order to reduce the risk of deadlocks. For a new transfer, it verifies the MPIN and available funds, updates both balances and records a ledger entry in one primary database transaction.
+
+The [shard connection manager](backend/src/main/java/com/banking/systemdesign/sharding/ShardConnectionManager.java) also attempts to copy the transaction and balances to the affected shards. These writes are best effort. A successful transfer confirms the primary write but does not guarantee that every shard has caught up.
+
+| Component | Implementation |
+| --- | --- |
+| [Rate limiting](backend/src/main/java/com/banking/systemdesign/ratelimiter) | A Redis Lua script updates token buckets atomically. If Redis is unavailable, each API instance enforces its own local limit. Rejected requests return HTTP `429` with a `Retry-After` header. |
+| [Autocomplete](backend/src/main/java/com/banking/service/BankingAutocompleteService.java) | A prefix trie matches names from the built-in biller list and saved beneficiaries. Redis caches results, with separate beneficiary keys for each customer. |
+| [Transaction IDs](backend/src/main/java/com/banking/systemdesign/idgenerator) | A Snowflake-style generator combines time, node and sequence values to produce transaction identifiers. |
+| [Receipt links](backend/src/main/java/com/banking/systemdesign/urlshortener) | Short codes let customers reopen receipts from a compact URL. |
+
+## API checks
+
+With the backend running, open these endpoints directly in a browser.
+
+| Endpoint | What to check |
+| --- | --- |
+| [`GET /api/health`](http://localhost:8081/api/health) | The API responds with its service name, status and timestamp. |
+| [`GET /api/autocomplete/billers?query=city&limit=5`](http://localhost:8081/api/autocomplete/billers?query=city&limit=5) | The suggestions include **City Electric Co.** |
+| [`GET /api/metrics`](http://localhost:8081/api/metrics) | The `rateLimiter` object reports allowed and rejected requests and average decision time. |
+
+## Testing
+
+| Working directory | Command | Purpose |
+| --- | --- | --- |
+| `backend/` | `mvn test` | Run unit and integration tests with an in-memory H2 database. |
+| `frontend/` | `npm run build` | Build the React application into `frontend/dist/`. |
+
+The H2 suite does not verify replication across PostgreSQL instances. Use the Compose environment to exercise that path.
+
+To stop the demo, press `Ctrl+C` in each application terminal, then run `docker compose down` from the repository root. Docker retains the named database volumes for the next run.
